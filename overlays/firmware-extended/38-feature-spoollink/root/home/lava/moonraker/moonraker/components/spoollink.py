@@ -664,6 +664,24 @@ class SpoolLink:
                 status="error")
             return
         spool_by_card = spools_by_card[0] if spools_by_card else None
+        if spool_by_id is None and spool_by_card is not None:
+            # One physical spool cannot sit in two channels. A card that
+            # resolves to a spool loaded elsewhere was read from the
+            # neighbouring spool (reader crosstalk), so applying it would book
+            # both channels, and the consumption, to one spool.
+            other = self._loaded_channel(spool_by_card["id"], channel)
+            if other is not None:
+                logging.warning(
+                    "[spoollink] ch%d: card %s resolves to spool %s, which is "
+                    "loaded on ch%d - reader crosstalk, not applied",
+                    channel, card_uid, spool_by_card["id"], other)
+                await self._spoollink_set(
+                    channel,
+                    f"SpoolLink: E{channel + 1} read the tag of spool "
+                    f"#{spool_by_card['id']} from E{other + 1} (reader crosstalk), "
+                    f"ignored. Assign the spool manually (Filament Manager)",
+                    status="error")
+                return
         spool = spool_by_id or spool_by_card
         cached = False
         if spool is None:
@@ -688,6 +706,16 @@ class SpoolLink:
             for stale in spools_by_card:
                 if stale["id"] == spool_by_id["id"]:
                     continue
+                other = self._loaded_channel(stale["id"], channel)
+                if other is not None:
+                    # The tag belongs to a spool loaded on another channel:
+                    # the reader picked it up from there, so it is not moved.
+                    logging.warning(
+                        "[spoollink] ch%d: card %s belongs to spool %s on ch%d, "
+                        "not rebinding it to spool %s",
+                        channel, card_uid, stale["id"], other, spool_by_id["id"])
+                    card_uid = None
+                    break
                 try:
                     await self._retry(
                         self._spoolman_remove_card_uid, stale, card_uid)
@@ -698,7 +726,8 @@ class SpoolLink:
                         "[spoollink] ch%d: unbind card %s from spool %s failed: %s",
                         channel, card_uid, stale["id"], e)
 
-            if card_uid.upper() not in self._card_uids(spool_by_id):
+            if (card_uid is not None
+                    and card_uid.upper() not in self._card_uids(spool_by_id)):
                 try:
                     spool = await self._retry(
                         self._spoolman_add_card_uid, spool_by_id, card_uid)
@@ -736,6 +765,15 @@ class SpoolLink:
         except Exception as e:
             logging.error("[spoollink] spool %s: clear location failed: %s",
                           spool_id, e)
+
+    def _loaded_channel(self, spool_id: int, channel: int) -> Optional[int]:
+        # Another channel that currently holds this spool: assigned in
+        # print_task_config and the feed sensor still sees filament (an
+        # unknown feed state counts as loaded).
+        for ch, sid in enumerate(self._ptc_spool_ids):
+            if ch != channel and sid == spool_id and self._feed_detected.get(ch, True):
+                return ch
+        return None
 
     def _spool_on_other_channel(self, spool_id: int, channel: int) -> bool:
         return any(sid == spool_id for ch, sid in self._channel_spool_ids.items()

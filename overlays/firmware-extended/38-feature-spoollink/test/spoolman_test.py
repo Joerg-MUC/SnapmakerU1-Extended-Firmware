@@ -435,6 +435,62 @@ async def test_location():
     check("location untouched", location(keep), "Shelf")
 
 
+async def test_crosstalk():
+    vendor = api("POST", "/vendor", {"name": "SpoolLink Crosstalk Test"})
+    filament = api("POST", "/filament", {
+        "name": "Crosstalk", "vendor_id": vendor["id"], "material": "PLA",
+        "density": 1.24, "diameter": 1.75, "color_hex": "0000FF"})
+
+    def spool(uids=""):
+        body = {"filament_id": filament["id"]}
+        if uids:
+            body["extra"] = {"card_uids": json.dumps(uids)}
+        return api("POST", "/spool", body)["id"]
+
+    print("-- reader crosstalk")
+    neighbour, own, bare = spool("DD01"), spool("DD02"), spool()
+    sl = load_spoollink()
+    await sl.component_init()
+    sl._ptc_spool_ids = [0, 0, 0, neighbour]
+    sl._feed_detected = {3: True}
+
+    sets = len(sl.klippy_apis.sets)
+    await sl._resolve_spool(2, card_uid="DD01")
+    check("card of a spool loaded on another channel is refused",
+          (len(sl.klippy_apis.sets) - sets, last_set(sl)["status"], "E4" in last_set(sl)["message"]),
+          (1, "error", True))
+
+    await sl._resolve_spool(2, card_uid="DD02")
+    check("own card still resolves", (last_set(sl)["status"], last_set(sl)["info"]["SPOOL_ID"]),
+          ("ok", own))
+
+    sl._feed_detected = {}
+    await sl._resolve_spool(2, card_uid="DD01")
+    check("unknown feed state counts as loaded", last_set(sl)["status"], "error")
+
+    sl._feed_detected = {3: False}
+    await sl._resolve_spool(2, card_uid="DD01")
+    check("spool taken out of the other channel moves on",
+          (last_set(sl)["status"], last_set(sl)["info"]["SPOOL_ID"]), ("ok", neighbour))
+
+    sl._ptc_spool_ids = [0, 0, 0, 0]
+    await sl._resolve_spool(2, card_uid="DD01")
+    check("no entry on the other channel", last_set(sl)["status"], "ok")
+
+    print("-- manual assignment while the neighbour tag is in the field")
+    sl._ptc_spool_ids = [0, 0, 0, neighbour]
+    sl._feed_detected = {3: True}
+    await sl._resolve_spool(2, spool_id=bare, card_uid="DD01")
+    check("tag stays on the loaded spool, new spool applied unbound",
+          (card_uids(neighbour), card_uids(bare), last_set(sl)["info"]["SPOOL_ID"]),
+          ("DD01", "", bare))
+
+    sl._ptc_spool_ids = [0, 0, 0, 0]
+    await sl._resolve_spool(2, spool_id=bare, card_uid="DD01")
+    check("tag moves when the old spool is not loaded",
+          (card_uids(neighbour), card_uids(bare)), ("", "DD01"))
+
+
 def get_record(spool_id):
     return api("GET", f"/spool/{spool_id}")
 
@@ -525,6 +581,7 @@ def main():
 
     asyncio.run(test_stores(native))
     asyncio.run(test_location())
+    asyncio.run(test_crosstalk())
     asyncio.run(test_cache(native))
     test_firmware_config(native)
 
