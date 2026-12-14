@@ -24,6 +24,8 @@ import json
 import logging
 import os
 import re
+import time
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
@@ -35,6 +37,10 @@ RESOLVE_METHOD = "spoollink_resolve_spool"
 UNLINK_METHOD = "spoollink_unlink_card"
 SET_ENDPOINT = "spoollink/set"
 TAG_API_MIN_VERSION = (0, 27, 0)
+# Cache entries that were not written for this long are dropped
+CACHE_TTL_DAYS = 14
+# Empty file in the cache directory: its entries carry Spoolman's time
+CACHE_CLOCK_MARKER = ".spoolman-time"
 
 
 def _unquote(value: str) -> str:
@@ -69,6 +75,8 @@ class SpoolLink:
             url = "http://" + url
         self._spoolman_url = url
         self._cache_dir: Optional[str] = config.get("cache_dir", None)
+        # Spoolman's time from its last response: (epoch, monotonic) or None
+        self._spoolman_clock: Optional[tuple] = None
         self._force_generic_vendor = config.getboolean(
             "force_generic_vendor", False)
         self._tag_api: bool = config.getchoice(
@@ -113,7 +121,7 @@ class SpoolLink:
             "toolhead": ["extruder"],
         }, self._handle_status_update, {})
         self._handle_status_update(status, 0.)
-        self._fire(self._refresh_cache())
+        self._fire(self._expire_cache())
 
     def _handle_klippy_disconnect(self) -> None:
         logging.info("[spoollink] Klippy disconnected")
@@ -288,6 +296,9 @@ class SpoolLink:
             os.makedirs(self._cache_dir, exist_ok=True)
             with open(path, "w") as f:
                 json.dump(spool, f)
+            now = self._spoolman_now()
+            if now is not None:
+                os.utime(path, (now, now))
             logging.info("[spoollink] cached spool %s for card %s",
                          spool.get("id"), card_uid)
         except Exception as e:
@@ -304,63 +315,90 @@ class SpoolLink:
         except Exception as e:
             logging.warning("[spoollink] cache delete failed for %s: %s", card_uid, e)
 
-    # Brings the cache in line with Spoolman while it is reachable. The record of
-    # every cached card is refreshed, and cards that no active spool carries any more
-    # (spool archived or deleted, tag moved to another spool) are dropped, so a stale
-    # card cannot resolve to the wrong spool during a Spoolman outage. Nothing is
-    # touched when Spoolman cannot be read.
-    async def _refresh_cache(self) -> None:
+    # Spoolman's time, taken from the `Date` header of its responses. The
+    # printer's own clock is not trusted (it may be wrong or unsynchronized), so
+    # cache timestamps and expiry use this one. The monotonic clock carries it
+    # forward between responses and is not affected by clock steps.
+    def _note_spoolman_time(self, resp: "HttpResponse") -> None:
+        date = resp.headers.get("date")
+        if not date:
+            return
+        try:
+            stamp = parsedate_to_datetime(date).timestamp()
+        except (TypeError, ValueError):
+            return
+        self._spoolman_clock = (stamp, time.monotonic())
+
+    def _spoolman_now(self) -> Optional[float]:
+        if self._spoolman_clock is None:
+            return None
+        stamp, mono = self._spoolman_clock
+        return stamp + (time.monotonic() - mono)
+
+    # Drops the entries that were not written for `CACHE_TTL_DAYS`, measured on
+    # Spoolman's clock. Every successful scan rewrites the entry of its card and
+    # stamps it with Spoolman's time. Nothing is dropped while Spoolman is
+    # unreachable. The first run only stamps the existing entries (their mtime
+    # came from the printer clock) and starts their TTL from there.
+    async def _expire_cache(self) -> None:
         if not self._cache_dir or not os.path.isdir(self._cache_dir):
             return
 
-        async def _fetch_spools() -> list:
+        async def _fetch_time() -> None:
             resp = await self.http_client.get(
-                f"{self._spoolman_url}/api/v1/spool?limit=1000", enable_cache=False)
+                f"{self._spoolman_url}/api/v1/info", enable_cache=False)
             if resp.status_code != 200:
-                # `text` is a property of HttpResponse, not a method
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
-            return resp.json()
+            self._note_spoolman_time(resp)
 
         try:
-            if self._tag_api and not await self._check_tag_api():
-                return
-            spools = await self._retry(_fetch_spools)
+            await self._retry(_fetch_time)
         except Exception as e:
-            logging.error("[spoollink] cache refresh skipped: %s", e)
+            logging.error("[spoollink] cache expiry skipped: %s", e)
             return
-        if len(spools) >= 1000:
-            logging.warning("[spoollink] cache refresh skipped: spool list may be "
-                            "truncated")
+        now = self._spoolman_now()
+        if now is None:
+            logging.warning("[spoollink] cache expiry skipped: Spoolman sent "
+                            "no usable Date header")
             return
-        holders: Dict[str, List[dict]] = {}
-        for spool in spools:
-            for uid in self._card_uids(spool):
-                holders.setdefault(uid.upper(), []).append(spool)
-        refreshed = dropped = 0
+
+        entries = []
         for name in sorted(os.listdir(self._cache_dir)):
             uid = name[:-len(".json")] if name.endswith(".json") else ""
-            if not uid or name != f"{uid.upper()}.json":
-                continue
-            found = holders.get(uid, [])
-            if not found:
-                logging.info("[spoollink] cache: no active spool carries card %s, "
-                             "dropping it", uid)
-                self._delete_cache(uid)
-                dropped += 1
-            elif len(found) > 1:
-                logging.warning("[spoollink] cache: card %s is on several spools, "
-                                "leaving it", uid)
-            else:
-                try:
-                    with open(self._cache_path(uid)) as f:
-                        current = json.load(f)
-                except Exception:
-                    current = None
-                if current != found[0]:
-                    self._save_cache(uid, found[0])
-                    refreshed += 1
-        logging.info("[spoollink] cache refresh: %d refreshed, %d dropped",
-                     refreshed, dropped)
+            # Files with another name are not ours and stay untouched
+            if uid and name == f"{uid.upper()}.json":
+                entries.append((uid, os.path.join(self._cache_dir, name)))
+
+        marker = os.path.join(self._cache_dir, CACHE_CLOCK_MARKER)
+        if not os.path.exists(marker):
+            try:
+                for _, path in entries:
+                    os.utime(path, (now, now))
+                open(marker, "w").close()
+            except OSError as e:
+                logging.warning("[spoollink] cache expiry: could not stamp "
+                                "entries: %s", e)
+                return
+            logging.info("[spoollink] cache expiry: stamped %d entries with "
+                         "Spoolman's time, ttl %d days starts now",
+                         len(entries), CACHE_TTL_DAYS)
+            return
+
+        limit = now - CACHE_TTL_DAYS * 86400
+        dropped = kept = 0
+        for uid, path in entries:
+            try:
+                if os.stat(path).st_mtime < limit:
+                    logging.info("[spoollink] cache: card %s not refreshed for "
+                                 "%d days, dropping it", uid, CACHE_TTL_DAYS)
+                    self._delete_cache(uid)
+                    dropped += 1
+                else:
+                    kept += 1
+            except OSError as e:
+                logging.warning("[spoollink] cache expiry failed for %s: %s", uid, e)
+        logging.info("[spoollink] cache expiry: %d dropped, %d kept (ttl %d days)",
+                     dropped, kept, CACHE_TTL_DAYS)
 
     # -- Spoolman REST ------------------------------------------------------
 
@@ -431,6 +469,7 @@ class SpoolLink:
         resp = await self.http_client.get(
             f"{self._spoolman_url}/api/v1/spool/{spool_id}", enable_cache=False)
         if resp.status_code == 200:
+            self._note_spoolman_time(resp)
             return resp.json()
         if resp.status_code == 404:
             return None
@@ -449,11 +488,13 @@ class SpoolLink:
                 enable_cache=False)
             if resp.status_code != 200:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text()}")
+            self._note_spoolman_time(resp)
             return resp.json()
         resp = await self.http_client.get(
             f"{self._spoolman_url}/api/v1/spool?limit=1000", enable_cache=False)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text()}")
+        self._note_spoolman_time(resp)
         spools = resp.json()
         return [s for s in spools if uid_upper in _parse_card_uids(s)]
 

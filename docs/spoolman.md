@@ -95,15 +95,17 @@ SpoolLink keeps the last resolved spool of every scanned card in
 `/oem/printer_data/config/extended/spoollink/<UID>.json`. The cache is only used
 when Spoolman cannot be reached while a card is scanned.
 
-The cache is kept in line with Spoolman whenever it is reachable:
+Entries expire so that cards which are no longer used do not stay forever:
 
-- every successful scan overwrites the entry of that card
-- when Klipper becomes ready (Moonraker start, Klipper restart), SpoolLink reads the
-  active spools once, refreshes the entry of every cached card and removes the entries of
-  cards that no active spool carries any more (spool archived or deleted, tag moved to
-  another spool)
-- a card that is on several active spools is left alone, and nothing is touched when
-  Spoolman cannot be read
+- every successful scan overwrites the entry of that card and stamps it with
+  Spoolman's time, taken from the `Date` header of its response (the printer's
+  own clock is not used, so a wrong or unsynchronized clock does no harm)
+- when Klipper becomes ready (Moonraker start, Klipper restart) and Spoolman is
+  reachable, entries that were not refreshed for 14 days are removed
+- nothing is removed while Spoolman cannot be reached
+- the first run after an update only stamps the existing entries with Spoolman's
+  time, so their TTL starts then (the marker file `.spoolman-time` in the cache
+  directory records this)
 
 ## Apps
 

@@ -25,8 +25,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 
 FEATURE_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
 OVERLAYS_DIR = os.path.join(FEATURE_DIR, "..")
@@ -54,8 +56,8 @@ def check(label, got, want):
 # -- Spoolman REST -------------------------------------------------------------
 
 class Response:
-    def __init__(self, status_code, data):
-        self.status_code, self._data = status_code, data
+    def __init__(self, status_code, data, headers=None):
+        self.status_code, self._data, self.headers = status_code, data, headers or {}
 
     def json(self):
         return json.loads(self._data) if self._data else None
@@ -70,9 +72,9 @@ def http(method, url, body=None):
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return Response(resp.status, resp.read())
+            return Response(resp.status, resp.read(), resp.headers)
     except urllib.error.HTTPError as e:
-        return Response(e.code, e.read())
+        return Response(e.code, e.read(), e.headers)
 
 
 def api(method, path, body=None):
@@ -308,8 +310,9 @@ def test_firmware_config(native):
         check("switch to card_uids", (result.returncode, current()), (0, "card_uids"))
 
 
-def get_record(spool_id):
-    return api("GET", f"/spool/{spool_id}")
+def spoolman_now():
+    """Spoolman's own idea of the current time, from the Date header."""
+    return parsedate_to_datetime(http("GET", f"{URL}/api/v1/info").headers["Date"]).timestamp()
 
 
 async def test_cache(native):
@@ -322,64 +325,97 @@ async def test_cache(native):
         print(f"-- card cache, {store} store")
         prefix = "CC" if store == "card_uids" else "DD"
 
-        def spool(uid, archived=False):
+        def spool(uid):
             body = {"filament_id": filament["id"]}
             if store == "card_uids":
                 body["extra"] = {"card_uids": json.dumps(uid)}
             spool_id = api("POST", "/spool", body)["id"]
             if store == "native":
                 api("POST", f"/spool/{spool_id}/tag", {"uid": uid})
-            if archived:
-                api("PATCH", f"/spool/{spool_id}", {"archived": True})
             return spool_id
 
         with tempfile.TemporaryDirectory() as cache:
-            def put(uid, record):
-                with open(os.path.join(cache, f"{uid}.json"), "w") as f:
-                    json.dump(record, f)
+            def path(name):
+                return os.path.join(cache, name)
 
-            def get(uid):
-                with open(os.path.join(cache, f"{uid}.json")) as f:
-                    return json.load(f)
+            def put(name, age_days):
+                """Writes a cache file whose mtime is age_days behind Spoolman's time."""
+                with open(path(name), "w") as f:
+                    json.dump({"id": 1}, f)
+                then = spoolman_now() - age_days * 86400
+                os.utime(path(name), (then, then))
 
             def has(name):
-                return os.path.exists(os.path.join(cache, name))
+                return os.path.exists(path(name))
 
-            a, b = spool(prefix + "01"), spool(prefix + "02")
-            gone = spool(prefix + "03", archived=True)
-            put(prefix + "01", {"id": a, "remaining_weight": -1})   # stale record
-            put(prefix + "02", get_record(b))                         # up to date
-            put(prefix + "03", {"id": gone})                          # archived spool
-            put(prefix + "04", {"id": 999999})                        # unknown card
-            with open(os.path.join(cache, "notes.txt"), "w") as f:
-                f.write("not a cache file")
-            if store == "card_uids":
-                # the same card on two active spools is ambiguous and left alone
-                e1, e2 = spool(prefix + "05"), spool(prefix + "05")
-                put(prefix + "05", {"id": e1})
+            def mtime_gap(name):
+                return abs(os.stat(path(name)).st_mtime - spoolman_now())
 
             link = load_spoollink(tag_store=store, cache_dir=cache)
-            await link._refresh_cache()
-            check("stale record refreshed", (get(prefix + "01")["id"], get(prefix + "01")["remaining_weight"]),
-                  (a, 1000.0))
-            check("up to date record kept", get(prefix + "02")["id"], b)
-            check("archived spool dropped", has(prefix + "03.json"), False)
-            check("unknown card dropped", has(prefix + "04.json"), False)
-            check("other files left alone", has("notes.txt"), True)
-            if store == "card_uids":
-                check("ambiguous card left alone", get(prefix + "05"), {"id": e1})
 
-            before = os.stat(os.path.join(cache, prefix + "01.json")).st_mtime_ns
-            await link._refresh_cache()
-            check("second run writes nothing",
-                  os.stat(os.path.join(cache, prefix + "01.json")).st_mtime_ns, before)
+            # The first run only stamps the existing entries with Spoolman's time,
+            # whatever the printer clock said when they were written
+            for n in ("01", "02", "03"):
+                put(f"{prefix}{n}.json", 0)
+                os.utime(path(f"{prefix}{n}.json"), (0, 0))
+            with open(path("notes.txt"), "w") as f:
+                f.write("not a cache file")
+            os.utime(path("notes.txt"), (0, 0))
+            await link._expire_cache()
+            check("first run drops nothing", [has(f"{prefix}{n}.json") for n in ("01", "02", "03")],
+                  [True, True, True])
+            check("first run stamps entries with Spoolman's time",
+                  all(mtime_gap(f"{prefix}{n}.json") < 60 for n in ("01", "02", "03")), True)
+            check("first run leaves other files alone", os.stat(path("notes.txt")).st_mtime, 0.0)
+            check("first run writes the marker", has(".spoolman-time"), True)
 
-            if store == "card_uids":
-                put(prefix + "06", {"id": 999999})
-                down = load_spoollink(tag_store=store, cache_dir=cache, server="http://127.0.0.1:9")
-                await down._refresh_cache()
-                check("nothing dropped while Spoolman is unreachable",
-                      (has(prefix + "01.json"), has(prefix + "06.json")), (True, True))
+            # Entries older than 14 days on Spoolman's clock are dropped, the printer
+            # clock is wrong on purpose and plays no role
+            put(prefix + "01.json", 15)
+            put(prefix + "02.json", 13)
+            put(prefix + "03.json", 40)
+            real_time = time.time
+            time.time = lambda: 0.0
+            try:
+                await link._expire_cache()
+            finally:
+                time.time = real_time
+            check("older than 14 days dropped", (has(prefix + "01.json"), has(prefix + "03.json")),
+                  (False, False))
+            check("younger than 14 days kept", has(prefix + "02.json"), True)
+            check("other files and marker left alone", (has("notes.txt"), has(".spoolman-time")),
+                  (True, True))
+
+            # A scan rewrites the entry and stamps it with Spoolman's time
+            spool_id = spool(prefix + "04")
+            put(prefix + "04.json", 13)
+            # Spoolman reports a time three days back, so its time differs from the
+            # real one and from the file system's
+            fake = spoolman_now() - 3 * 86400
+            link._note_spoolman_time = lambda resp: setattr(
+                link, "_spoolman_clock", (fake, time.monotonic()))
+            time.time = lambda: 0.0
+            try:
+                await link._resolve_spool(0, card_uid=prefix + "04")
+            finally:
+                time.time = real_time
+            check("scan resolves the card", last_set(link)["info"]["SPOOL_ID"], spool_id)
+            check("scan rewrites the entry", json.load(open(path(prefix + "04.json")))["id"], spool_id)
+            check("scan stamps the entry with Spoolman's time",
+                  abs(os.stat(path(prefix + "04.json")).st_mtime - fake) < 60, True)
+
+        # Nothing is dropped, and nothing stamped, while Spoolman is unreachable
+        with tempfile.TemporaryDirectory() as cache:
+            with open(os.path.join(cache, prefix + "05.json"), "w") as f:
+                json.dump({"id": 1}, f)
+            os.utime(os.path.join(cache, prefix + "05.json"), (0, 0))
+            down = load_spoollink(tag_store=store, cache_dir=cache, server="http://127.0.0.1:9")
+            await down._expire_cache()
+            check("nothing dropped while Spoolman is unreachable",
+                  os.path.exists(os.path.join(cache, prefix + "05.json")), True)
+            check("nothing stamped while Spoolman is unreachable",
+                  (os.stat(os.path.join(cache, prefix + "05.json")).st_mtime,
+                   os.path.exists(os.path.join(cache, ".spoolman-time"))), (0.0, False))
 
 
 def main():
