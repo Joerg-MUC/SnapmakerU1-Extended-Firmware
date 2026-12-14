@@ -317,7 +317,8 @@ class SpoolLink:
             resp = await self.http_client.get(
                 f"{self._spoolman_url}/api/v1/spool?limit=1000", enable_cache=False)
             if resp.status_code != 200:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text()}")
+                # `text` is a property of HttpResponse, not a method
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
             return resp.json()
 
         try:
