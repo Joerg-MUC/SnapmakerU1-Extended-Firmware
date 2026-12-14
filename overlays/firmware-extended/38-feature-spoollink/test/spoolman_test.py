@@ -310,6 +310,11 @@ def test_firmware_config(native):
         check("switch to card_uids", (result.returncode, current()), (0, "card_uids"))
 
 
+async def settle():
+    """Lets a background expiry run, started by a response, finish."""
+    await asyncio.sleep(0.3)
+
+
 def spoolman_now():
     """Spoolman's own idea of the current time, from the Date header."""
     return parsedate_to_datetime(http("GET", f"{URL}/api/v1/info").headers["Date"]).timestamp()
@@ -361,7 +366,8 @@ async def test_cache(native):
             with open(path("notes.txt"), "w") as f:
                 f.write("not a cache file")
             os.utime(path("notes.txt"), (0, 0))
-            await link._expire_cache()
+            await link._probe_spoolman_time()   # the first response starts the run
+            await settle()
             check("first run drops nothing", [has(f"{prefix}{n}.json") for n in ("01", "02", "03")],
                   [True, True, True])
             check("first run stamps entries with Spoolman's time",
@@ -385,6 +391,16 @@ async def test_cache(native):
             check("younger than 14 days kept", has(prefix + "02.json"), True)
             check("other files and marker left alone", (has("notes.txt"), has(".spoolman-time")),
                   (True, True))
+
+            # The first response of a new day on Spoolman's calendar starts a run
+            put(prefix + "06.json", 15)
+            await link._probe_spoolman_time()
+            await settle()
+            check("same day: no new run", has(prefix + "06.json"), True)
+            link._expiry_day -= 1               # Spoolman's date changes
+            await link._probe_spoolman_time()
+            await settle()
+            check("new day on Spoolman starts a run", has(prefix + "06.json"), False)
 
             # A scan rewrites the entry and stamps it with Spoolman's time
             spool_id = spool(prefix + "04")
@@ -410,6 +426,7 @@ async def test_cache(native):
                 json.dump({"id": 1}, f)
             os.utime(os.path.join(cache, prefix + "05.json"), (0, 0))
             down = load_spoollink(tag_store=store, cache_dir=cache, server="http://127.0.0.1:9")
+            await down._probe_spoolman_time()
             await down._expire_cache()
             check("nothing dropped while Spoolman is unreachable",
                   os.path.exists(os.path.join(cache, prefix + "05.json")), True)

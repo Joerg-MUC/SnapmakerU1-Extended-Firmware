@@ -95,16 +95,25 @@ SpoolLink keeps the last resolved spool of every scanned card in
 `/oem/printer_data/config/extended/spoollink/<UID>.json`. The cache is only used
 when Spoolman cannot be reached while a card is scanned.
 
-Entries expire so that cards which are no longer used do not stay forever:
+Entries expire so that cards which are no longer used do not stay forever. An
+entry is removed when it was not written for 14 days.
 
-- every successful scan overwrites the entry of that card and stamps it with
-  Spoolman's time, taken from the `Date` header of its response (the printer's
-  own clock is not used, so a wrong or unsynchronized clock does no harm)
-- when Klipper becomes ready (Moonraker start, Klipper restart) and Spoolman is
-  reachable, entries that were not refreshed for 14 days are removed
-- nothing is removed while Spoolman cannot be reached
+**The age is measured on Spoolman's clock, not the printer's.** The printer clock
+may be wrong or unsynchronized (NTP unreachable, no battery-backed clock), which
+would drop entries too early or keep them forever. Every Spoolman response
+carries its time in the `Date` header, and SpoolLink uses that instead:
+
+- every successful scan overwrites the entry of that card and sets its file
+  modification time (`mtime`) to Spoolman's time from that response. Writing the
+  entry does not depend on this; if setting the time fails, the entry is still written
+- the first Spoolman response of a new day (Spoolman's calendar, UTC) starts an
+  expiry run, which removes the entries older than 14 days. This happens when
+  Moonraker starts and then with the first scan that reaches Spoolman after
+  midnight, so a printer that stays up for days is cleaned up as well
+- a run does not wait for Spoolman or for a scan, and nothing is removed while
+  Spoolman cannot be reached
 - the first run after an update only stamps the existing entries with Spoolman's
-  time, so their TTL starts then (the marker file `.spoolman-time` in the cache
+  time, so their 14 days start then (the marker file `.spoolman-time` in the cache
   directory records this)
 
 ## Apps

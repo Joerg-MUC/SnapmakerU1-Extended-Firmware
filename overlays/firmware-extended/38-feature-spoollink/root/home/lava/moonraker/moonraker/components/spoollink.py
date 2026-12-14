@@ -77,6 +77,8 @@ class SpoolLink:
         self._cache_dir: Optional[str] = config.get("cache_dir", None)
         # Spoolman's time from its last response: (epoch, monotonic) or None
         self._spoolman_clock: Optional[tuple] = None
+        # Day (Spoolman's calendar, UTC) of the last cache expiry run
+        self._expiry_day: Optional[int] = None
         self._force_generic_vendor = config.getboolean(
             "force_generic_vendor", False)
         self._tag_api: bool = config.getchoice(
@@ -121,7 +123,7 @@ class SpoolLink:
             "toolhead": ["extruder"],
         }, self._handle_status_update, {})
         self._handle_status_update(status, 0.)
-        self._fire(self._expire_cache())
+        self._fire(self._probe_spoolman_time())
 
     def _handle_klippy_disconnect(self) -> None:
         logging.info("[spoollink] Klippy disconnected")
@@ -296,13 +298,19 @@ class SpoolLink:
             os.makedirs(self._cache_dir, exist_ok=True)
             with open(path, "w") as f:
                 json.dump(spool, f)
-            now = self._spoolman_now()
-            if now is not None:
-                os.utime(path, (now, now))
             logging.info("[spoollink] cached spool %s for card %s",
                          spool.get("id"), card_uid)
         except Exception as e:
             logging.warning("[spoollink] cache write failed for %s: %s", card_uid, e)
+            return
+        # Stamp the entry with Spoolman's time (see _note_spoolman_time)
+        now = self._spoolman_now()
+        if now is not None:
+            try:
+                os.utime(path, (now, now))
+            except OSError as e:
+                logging.warning("[spoollink] cache stamp failed for %s: %s",
+                                card_uid, e)
 
     def _delete_cache(self, card_uid: str) -> None:
         path = self._cache_path(card_uid)
@@ -328,6 +336,12 @@ class SpoolLink:
         except (TypeError, ValueError):
             return
         self._spoolman_clock = (stamp, time.monotonic())
+        # The first response of a new day on Spoolman's calendar starts an expiry
+        # run, so a printer that stays up for days is cleaned up as well
+        day = int(stamp // 86400)
+        if day != self._expiry_day:
+            self._expiry_day = day
+            self._fire(self._expire_cache())
 
     def _spoolman_now(self) -> Optional[float]:
         if self._spoolman_clock is None:
@@ -335,13 +349,10 @@ class SpoolLink:
         stamp, mono = self._spoolman_clock
         return stamp + (time.monotonic() - mono)
 
-    # Drops the entries that were not written for `CACHE_TTL_DAYS`, measured on
-    # Spoolman's clock. Every successful scan rewrites the entry of its card and
-    # stamps it with Spoolman's time. Nothing is dropped while Spoolman is
-    # unreachable. The first run only stamps the existing entries (their mtime
-    # came from the printer clock) and starts their TTL from there.
-    async def _expire_cache(self) -> None:
-        if not self._cache_dir or not os.path.isdir(self._cache_dir):
+    # Asks Spoolman for its time. Every response carries it, and the first one
+    # of a day starts the cache expiry (see _note_spoolman_time).
+    async def _probe_spoolman_time(self) -> None:
+        if not self._cache_dir:
             return
 
         async def _fetch_time() -> None:
@@ -354,12 +365,20 @@ class SpoolLink:
         try:
             await self._retry(_fetch_time)
         except Exception as e:
-            logging.error("[spoollink] cache expiry skipped: %s", e)
+            logging.error("[spoollink] could not read Spoolman's time: %s", e)
+
+    # Drops the entries that were not written for `CACHE_TTL_DAYS`, measured on
+    # Spoolman's clock. Every successful scan rewrites the entry of its card and
+    # stamps it with Spoolman's time. Nothing is dropped while Spoolman is
+    # unreachable. The first run only stamps the existing entries (their mtime
+    # came from the printer clock) and starts their TTL from there. The run does
+    # not await anything, so it cannot interleave with a cache write, and a
+    # scan never waits for it.
+    async def _expire_cache(self) -> None:
+        if not self._cache_dir or not os.path.isdir(self._cache_dir):
             return
         now = self._spoolman_now()
         if now is None:
-            logging.warning("[spoollink] cache expiry skipped: Spoolman sent "
-                            "no usable Date header")
             return
 
         entries = []
