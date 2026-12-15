@@ -18,8 +18,10 @@ need PyYAML and are skipped without it.
 """
 import argparse
 import asyncio
+import calendar
 import importlib.util
 import json
+import logging
 import os
 import re
 import subprocess
@@ -498,6 +500,29 @@ async def settle():
     await asyncio.sleep(0.3)
 
 
+class LogCapture:
+    """Collects the log records of the root logger while active."""
+
+    def __enter__(self):
+        self.records = []
+        outer = self.records
+
+        class Handler(logging.Handler):
+            def emit(self, record):
+                outer.append(record)
+
+        self.handler = Handler(level=logging.DEBUG)
+        self.old_level = logging.getLogger().level
+        logging.getLogger().setLevel(logging.DEBUG)
+        logging.getLogger().addHandler(self.handler)
+        return self.records
+
+    def __exit__(self, *exc):
+        logging.getLogger().removeHandler(self.handler)
+        logging.getLogger().setLevel(self.old_level)
+        return False
+
+
 def spoolman_now():
     """Spoolman's own idea of the current time, from the Date header."""
     return parsedate_to_datetime(http("GET", f"{URL}/api/v1/info").headers["Date"]).timestamp()
@@ -603,19 +628,234 @@ async def test_cache(native):
             check("scan sets mtime from Spoolman's time",
                   abs(os.stat(path(prefix + "04.json")).st_mtime - fake) < 60, True)
 
-        # Nothing is dropped, and no mtime set, while Spoolman is unreachable
+        # A response without a usable Date header leaves the clock alone and starts
+        # no run, so nothing expires and no mtime is set
         with tempfile.TemporaryDirectory() as cache:
-            with open(os.path.join(cache, prefix + "05.json"), "w") as f:
+            plain = load_spoollink(tag_store=store, cache_dir=cache)
+            for label, headers in (("missing", {}), ("empty", {"date": ""}),
+                                   ("garbage", {"date": "garbage"}),
+                                   ("impossible", {"date": "Tue, 99 Dec 2026 99:99:99 GMT"})):
+                plain._note_spoolman_time(Response(200, b"{}", headers))
+                await settle()
+                check(f"{label} Date header: no clock, no run",
+                      (plain._spoolman_clock, plain._expiry_day), (None, None))
+
+        # A zone without offset ("-0000") means UTC, whatever the printer's zone is,
+        # and a header that raises something unexpected does not fail the request
+        with tempfile.TemporaryDirectory() as cache:
+            zoned = load_spoollink(tag_store=store, cache_dir=cache)
+            old_tz = os.environ.get("TZ")
+            os.environ["TZ"] = "Asia/Tokyo"
+            time.tzset()
+            try:
+                zoned._note_spoolman_time(
+                    Response(200, b"{}", {"date": "Tue, 15 Dec 2026 12:00:00 -0000"}))
+            finally:
+                if old_tz is None:
+                    del os.environ["TZ"]
+                else:
+                    os.environ["TZ"] = old_tz
+                time.tzset()
+            await settle()
+            check("Date without zone offset is UTC",
+                  zoned._spoolman_clock[0], float(calendar.timegm((2026, 12, 15, 12, 0, 0))))
+
+            class Raising:
+                def get(self, key, default=None):
+                    raise RuntimeError("broken headers")
+
+            raised = load_spoollink(tag_store=store, cache_dir=cache)
+            try:
+                raised._note_spoolman_time(Response(200, b"{}", Raising()))
+                outcome = "no exception"
+            except Exception as e:
+                outcome = f"raised {e!r}"
+            check("unexpected header error does not propagate",
+                  (outcome, raised._spoolman_clock), ("no exception", None))
+
+        # The limit is 14 days on Spoolman's clock: just under is kept, just over
+        # is dropped. Entries are named like card UIDs only when upper case
+        with tempfile.TemporaryDirectory() as cache:
+            def edge(name, seconds_off):
+                with open(os.path.join(cache, name), "w") as f:
+                    json.dump({"id": 1}, f)
+                then = stamp - 14 * 86400 + seconds_off
+                os.utime(os.path.join(cache, name), (then, then))
+
+            edge_link = load_spoollink(tag_store=store, cache_dir=cache)
+            stamp = spoolman_now()
+            edge_link._spoolman_clock = (stamp, time.monotonic())
+            open(os.path.join(cache, ".spoolman-time"), "w").close()
+            edge(prefix + "07.json", 60)        # a minute short of 14 days
+            edge(prefix + "08.json", -60)       # a minute over 14 days
+            edge("abcdef.json", -40 * 86400)    # lower case: not a card UID
+            await edge_link._expire_cache()
+            check("14 day limit: just under kept, just over dropped",
+                  [os.path.exists(os.path.join(cache, n))
+                   for n in (prefix + "07.json", prefix + "08.json")], [True, False])
+            check("file not named like a card UID is left alone",
+                  os.path.exists(os.path.join(cache, "abcdef.json")), True)
+
+            # Spoolman's clock is the reference, not the system's: with a Spoolman
+            # time 30 days ahead, an entry written just now is 30 days old
+            stamp = spoolman_now() + 30 * 86400
+            edge_link._spoolman_clock = (stamp, time.monotonic())
+            for name, mtime in ((prefix + "09.json", time.time()),
+                                (prefix + "10.json", stamp - 86400)):
+                with open(os.path.join(cache, name), "w") as f:
+                    json.dump({"id": 1}, f)
+                os.utime(os.path.join(cache, name), (mtime, mtime))
+            await edge_link._expire_cache()
+            check("age is measured against Spoolman's time, not the system's",
+                  [os.path.exists(os.path.join(cache, n))
+                   for n in (prefix + "09.json", prefix + "10.json")], [False, True])
+
+        # Names that look similar to cache entries but are not stay untouched,
+        # including directories, and a file that cannot be removed is not
+        # counted as dropped
+        with tempfile.TemporaryDirectory() as cache:
+            odd = load_spoollink(tag_store=store, cache_dir=cache)
+            odd._spoolman_clock = (spoolman_now(), time.monotonic())
+            open(os.path.join(cache, ".spoolman-time"), "w").close()
+            os.mkdir(os.path.join(cache, "ABCD.json"))
+            for name in ("README.json", "AB-CD.json", "AB CD.json", ".json"):
+                with open(os.path.join(cache, name), "w") as f:
+                    f.write("{}")
+                os.utime(os.path.join(cache, name), (0, 0))
+            with LogCapture() as records:
+                await odd._expire_cache()
+            names = sorted(os.listdir(cache))
+            check("names that are not card UIDs and directories stay",
+                  names, sorted([".spoolman-time", "ABCD.json", "README.json",
+                                 "AB-CD.json", "AB CD.json", ".json"]))
+            check("nothing counted as dropped",
+                  [r.getMessage() for r in records if "expiry:" in r.getMessage()],
+                  ["[spoollink] cache expiry: 0 dropped, 0 kept (ttl 14 days)"])
+
+        # An entry that cannot be removed stays, and is not counted as dropped
+        with tempfile.TemporaryDirectory() as cache:
+            stuck = load_spoollink(tag_store=store, cache_dir=cache)
+            stuck._spoolman_clock = (spoolman_now(), time.monotonic())
+            open(os.path.join(cache, ".spoolman-time"), "w").close()
+            with open(os.path.join(cache, prefix + "14.json"), "w") as f:
                 json.dump({"id": 1}, f)
-            os.utime(os.path.join(cache, prefix + "05.json"), (0, 0))
+            os.utime(os.path.join(cache, prefix + "14.json"), (0, 0))
+            real_remove = os.remove
+
+            def failing_remove(path):
+                raise PermissionError("not allowed")
+
+            os.remove = failing_remove
+            try:
+                with LogCapture() as records:
+                    await stuck._expire_cache()
+            finally:
+                os.remove = real_remove
+            check("entry that cannot be removed is kept, not counted as dropped",
+                  [r.getMessage() for r in records if "expiry:" in r.getMessage()],
+                  ["[spoollink] cache expiry: 0 dropped, 1 kept (ttl 14 days)"])
+
+        # One entry that cannot be stamped does not keep the first run from the
+        # others and from writing the marker
+        with tempfile.TemporaryDirectory() as cache:
+            first = load_spoollink(tag_store=store, cache_dir=cache)
+            first._spoolman_clock = (spoolman_now(), time.monotonic())
+            for n in ("11", "12", "13"):
+                with open(os.path.join(cache, f"{prefix}{n}.json"), "w") as f:
+                    json.dump({"id": 1}, f)
+                os.utime(os.path.join(cache, f"{prefix}{n}.json"), (0, 0))
+            real_utime = os.utime
+
+            def failing_utime(path, times=None, **kwargs):
+                if str(path).endswith(prefix + "12.json"):
+                    raise PermissionError("not allowed")
+                return real_utime(path, times, **kwargs)
+
+            os.utime = failing_utime
+            try:
+                with LogCapture() as records:
+                    await first._expire_cache()
+            finally:
+                os.utime = real_utime
+            check("first run stamps the other entries and writes the marker",
+                  ([os.stat(os.path.join(cache, f"{prefix}{n}.json")).st_mtime > 0
+                    for n in ("11", "12", "13")],
+                   os.path.exists(os.path.join(cache, ".spoolman-time"))),
+                  ([True, False, True], True))
+            check("first run warns about the entry it could not stamp",
+                  [r.levelname for r in records if prefix + "12" in r.getMessage()],
+                  ["WARNING"])
+
+            # An unreadable directory ends the run with a warning, not with an error
+            gone = load_spoollink(tag_store=store, cache_dir=os.path.join(cache, "x"))
+            gone._spoolman_clock = (spoolman_now(), time.monotonic())
+            real_isdir, real_listdir = os.path.isdir, os.listdir
+
+            def failing_listdir(path="."):
+                raise PermissionError("not allowed")
+
+            os.listdir = failing_listdir
+            os.path.isdir = lambda path: True
+            try:
+                with LogCapture() as records:
+                    await gone._expire_cache()
+            finally:
+                os.listdir, os.path.isdir = real_listdir, real_isdir
+            check("unreadable cache directory: warning only",
+                  [r.levelname for r in records], ["WARNING"])
+
+        # A failing probe is logged as a warning and leaves the clock unset
+        with tempfile.TemporaryDirectory() as cache:
+            class Failing:
+                async def get(self, url, enable_cache=True):
+                    return Response(500, b"boom")
+
+            failing = load_spoollink(tag_store=store, cache_dir=cache)
+            failing.http_client = Failing()
+
+            async def once(fn, *args, **kwargs):
+                return await fn(*args, **kwargs)
+
+            failing._retry = once               # no waiting between attempts
+            with LogCapture() as records:
+                await failing._probe_spoolman_time()
+            check("failing probe: warning, clock unset",
+                  ([(r.levelname, "HTTP 500" in r.getMessage()) for r in records],
+                   failing._spoolman_clock), ([("WARNING", True)], None))
+
+        # While Spoolman is unreachable, a scan is served from the cache and nothing
+        # is dropped or stamped, even when Spoolman's time is known and an entry is
+        # older than 14 days
+        with tempfile.TemporaryDirectory() as cache:
+            up = load_spoollink(tag_store=store, cache_dir=cache)
+            spool_id = spool(prefix + "05")
+            await up._resolve_spool(0, card_uid=prefix + "05")
+            await settle()                      # the run this response started is over
+            entry = os.path.join(cache, prefix + "05.json")
+            old = spoolman_now() - 15 * 86400
+            os.utime(entry, (old, old))
+            open(os.path.join(cache, ".spoolman-time"), "w").close()
+
             down = load_spoollink(tag_store=store, cache_dir=cache, server="http://127.0.0.1:9")
-            await down._probe_spoolman_time()
-            await down._expire_cache()
-            check("nothing dropped while Spoolman is unreachable",
-                  os.path.exists(os.path.join(cache, prefix + "05.json")), True)
-            check("no mtime set while Spoolman is unreachable",
-                  (os.stat(os.path.join(cache, prefix + "05.json")).st_mtime,
-                   os.path.exists(os.path.join(cache, ".spoolman-time"))), (0.0, False))
+            down._spoolman_clock = (spoolman_now(), time.monotonic())
+            await down._resolve_spool(0, card_uid=prefix + "05")
+            check("unreachable Spoolman: scan is served from the cache",
+                  last_set(down)["info"]["SPOOL_ID"], spool_id)
+            check("unreachable Spoolman: no run started and the entry stays",
+                  (down._expiry_day, os.path.exists(entry), os.stat(entry).st_mtime), (None, True, old))
+
+        # Without any Spoolman time, nothing is dropped and no mtime is set
+        with tempfile.TemporaryDirectory() as cache:
+            with open(os.path.join(cache, prefix + "06.json"), "w") as f:
+                json.dump({"id": 1}, f)
+            os.utime(os.path.join(cache, prefix + "06.json"), (0, 0))
+            blind = load_spoollink(tag_store=store, cache_dir=cache, server="http://127.0.0.1:9")
+            await blind._probe_spoolman_time()
+            await blind._expire_cache()
+            check("no Spoolman time: nothing dropped, no mtime set, no marker",
+                  (os.path.exists(os.path.join(cache, prefix + "06.json")),
+                   os.stat(os.path.join(cache, prefix + "06.json")).st_mtime,
+                   os.path.exists(os.path.join(cache, ".spoolman-time"))), (True, 0.0, False))
 
 
 def main():
