@@ -68,6 +68,15 @@ def _parse_variant(vendor: str, filament: dict) -> str:
     return "Basic" if vendor.lower() == "snapmaker" else ""
 
 
+def _slot_label(channel: int) -> str:
+    # Tool heads are counted from 1, like on the printer
+    return f"T{channel + 1}"
+
+
+def _slot_value(spool: dict) -> str:
+    return _unquote((spool.get("extra") or {}).get("slot") or "")
+
+
 class SpoolLink:
     def __init__(self, config: ConfigHelper) -> None:
         self.server = config.get_server()
@@ -92,6 +101,9 @@ class SpoolLink:
         # location is cleared (set to null) instead.
         self._unload_location: str = (
             config.get("unload_location", "") or "").strip()
+        # The tool head a spool sits on, in the extra field `slot`. Without
+        # its own setting it follows sync_location.
+        self._sync_slot = config.getboolean("sync_slot", self._sync_location)
         self.http_client: HttpClient = self.server.lookup_component("http_client")
         self.klippy_apis: APIComp = self.server.lookup_component("klippy_apis")
 
@@ -116,11 +128,12 @@ class SpoolLink:
         logging.info(
             "spoollink starting (spoolman: %s, cache: %s, "
             "force generic vendor: %s, tag store: %s, "
-            "sync location: %s, unload location: %s)",
+            "sync location: %s, unload location: %s, sync slot: %s)",
             self._spoolman_url, self._cache_dir or "disabled",
             self._force_generic_vendor,
             "native" if self._tag_api else "card_uids",
-            self._sync_location, self._unload_location or "clear")
+            self._sync_location, self._unload_location or "clear",
+            self._sync_slot)
         await self._check_tag_api()
         await self._ensure_fields()
         if self._sync_location:
@@ -199,7 +212,7 @@ class SpoolLink:
                 self._ptc_spool_ids = new_ids
                 self._fire(self._sync_active_spool())
 
-        if self._sync_location:
+        if self._sync_location or self._sync_slot:
             for feed_key in ("filament_feed left", "filament_feed right"):
                 feed = status.get(feed_key)
                 if not isinstance(feed, dict):
@@ -232,11 +245,12 @@ class SpoolLink:
                     "[spoollink] ch%d: filament_feed reports empty, spool %s "
                     "is still on another channel, keeping location",
                     channel, spool_id)
+                self._move_slot(spool_id, channel)
             elif spool_id:
                 logging.info(
                     "[spoollink] ch%d: filament_feed reports empty, "
-                    "clearing location for spool %s", channel, spool_id)
-                self._fire(self._clear_location_for_spool(spool_id))
+                    "releasing spool %s", channel, spool_id)
+                self._fire(self._release_spool(spool_id, {_slot_label(channel)}))
 
     def _handle_filament_detect_channel(self, ch: int, info: Any) -> None:
         if not isinstance(info, dict):
@@ -545,6 +559,8 @@ class SpoolLink:
         if not self._tag_api:
             await self._ensure_field("spool", "card_uids", "Card UIDs")
         await self._ensure_field("filament", "variant", "Variant")
+        if self._sync_slot:
+            await self._ensure_field("spool", "slot", "Slot")
 
     async def _ensure_field(self, entity_type: str, key: str, name: str) -> None:
         base = f"{self._spoolman_url}/api/v1/field/{entity_type}"
@@ -648,6 +664,19 @@ class SpoolLink:
         if resp.status_code == 200:
             return resp.json()
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+
+    async def _spoolman_patch_slot(self, spool_id: int,
+                                   slot: Optional[str]) -> None:
+        # Spoolman merges `extra`: other fields stay, null removes this one
+        url = f"{self._spoolman_url}/api/v1/spool/{spool_id}"
+        body = {"extra": {"slot": None if slot is None else json.dumps(slot)}}
+        resp = await self.http_client.request("PATCH", url, body=body)
+        if resp.status_code == 400 and slot is not None:
+            # The field was not there when SpoolLink started
+            await self._ensure_field("spool", "slot", "Slot")
+            resp = await self.http_client.request("PATCH", url, body=body)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
 
     async def _spoolman_add_card_uid(self, spool: dict, card_uid: str) -> dict:
         uid_upper = card_uid.upper()
@@ -852,6 +881,42 @@ class SpoolLink:
             logging.error("[spoollink] spool %s: clear location failed: %s",
                           spool_id, e)
 
+    async def _set_slot_for_spool(self, spool_id: int, slot: str) -> None:
+        try:
+            await self._retry(self._spoolman_patch_slot, spool_id, slot)
+            logging.info("[spoollink] spool %s: slot set to %r", spool_id, slot)
+        except Exception as e:
+            logging.error("[spoollink] spool %s: set slot failed: %s",
+                          spool_id, e)
+
+    async def _clear_slot_for_spool(self, spool_id: int, ours: set) -> None:
+        # Only a slot SpoolLink wrote is removed. A shelf position entered by
+        # hand, or the slot another printer wrote, stays.
+        try:
+            spool = await self._retry(self._spoolman_get_by_id, spool_id)
+            if spool is None or _slot_value(spool) not in ours:
+                return
+            await self._retry(self._spoolman_patch_slot, spool_id, None)
+            logging.info("[spoollink] spool %s: slot cleared", spool_id)
+        except Exception as e:
+            logging.error("[spoollink] spool %s: clear slot failed: %s",
+                          spool_id, e)
+
+    async def _release_spool(self, spool_id: int, slots: set) -> None:
+        if self._sync_location:
+            await self._clear_location_for_spool(spool_id)
+        if self._sync_slot:
+            await self._clear_slot_for_spool(spool_id, slots)
+
+    def _move_slot(self, spool_id: int, left: int) -> None:
+        # The spool stays in the printer on another channel
+        if not self._sync_slot:
+            return
+        for ch, sid in self._channel_spool_ids.items():
+            if sid == spool_id and ch != left:
+                self._fire(self._set_slot_for_spool(spool_id, _slot_label(ch)))
+                return
+
     def _loaded_channel(self, spool_id: int, channel: int) -> Optional[int]:
         # Another channel that currently holds this spool: assigned in
         # print_task_config and the feed sensor still sees filament (an
@@ -866,10 +931,13 @@ class SpoolLink:
                    if ch != channel)
 
     async def _reconcile_locations(self) -> None:
-        # Clear the location of every spool that carries this printer's name
-        # but is not loaded anymore. Covers spools whose unload was missed
-        # while Klippy was disconnected, which the in-memory map forgets.
-        if not self._sync_location or not self._device_name:
+        # Clear the location and slot of every spool that carries this
+        # printer's name but is not loaded anymore. Covers spools whose unload
+        # was missed while Klippy was disconnected, which the in-memory map
+        # forgets. Without sync_location nothing tells which slots are ours,
+        # so only the loaded spools get theirs.
+        by_location = self._sync_location and bool(self._device_name)
+        if not by_location and not self._sync_slot:
             return
         # Rebuild the channel map from the loaded spools, so that unloads after
         # a reconnect are still detected by the feed sensor.
@@ -893,32 +961,45 @@ class SpoolLink:
         except Exception as e:
             logging.error("[spoollink] location reconcile failed: %s", e)
             return
+        channels = {sid: ch for ch, sid in self._channel_spool_ids.items() if sid}
+        any_slot = {_slot_label(ch) for ch in range(len(self._ptc_spool_ids) or 4)}
         for spool in spools:
             spool_id = spool.get("id")
-            if (spool.get("location") == self._device_name
-                    and spool_id and spool_id not in loaded):
+            if not spool_id:
+                continue
+            if (by_location and spool.get("location") == self._device_name
+                    and spool_id not in loaded):
                 logging.info("[spoollink] spool %s: stale location, clearing",
                              spool_id)
-                self._fire(self._clear_location_for_spool(spool_id))
+                self._fire(self._release_spool(spool_id, any_slot))
+            elif self._sync_slot and spool_id in channels:
+                slot = _slot_label(channels[spool_id])
+                if _slot_value(spool) != slot:
+                    self._fire(self._set_slot_for_spool(spool_id, slot))
 
     async def _apply_spool(self, channel: int, spool: dict, uid_hex: str,
                            cached: bool = False) -> None:
         spool_id = spool.get("id", 0)
-        if self._sync_location:
+        if self._sync_location or self._sync_slot:
             # A new spool on an occupied channel replaces the old one without
-            # a feed-sensor transition. Clear the old spool's location so it
-            # does not keep pointing at this printer.
+            # a feed-sensor transition. Release the old spool so it does not
+            # keep pointing at this printer.
             previous = self._channel_spool_ids.get(channel)
-            if previous and previous != spool_id and not self._spool_on_other_channel(
-                    previous, channel):
-                logging.info(
-                    "[spoollink] ch%d: spool %s replaced by %s, clearing location",
-                    channel, previous, spool_id)
-                self._fire(self._clear_location_for_spool(previous))
+            if previous and previous != spool_id:
+                if self._spool_on_other_channel(previous, channel):
+                    self._move_slot(previous, channel)
+                else:
+                    logging.info(
+                        "[spoollink] ch%d: spool %s replaced by %s, releasing it",
+                        channel, previous, spool_id)
+                    self._fire(self._release_spool(previous, {_slot_label(channel)}))
             self._channel_spool_ids[channel] = spool_id
-            if (self._device_name and spool_id
-                    and spool.get("location") != self._device_name and not cached):
-                self._fire(self._sync_location_for_spool(spool_id, self._device_name))
+            if spool_id and not cached:
+                if (self._sync_location and self._device_name
+                        and spool.get("location") != self._device_name):
+                    self._fire(self._sync_location_for_spool(spool_id, self._device_name))
+                if self._sync_slot and _slot_value(spool) != _slot_label(channel):
+                    self._fire(self._set_slot_for_spool(spool_id, _slot_label(channel)))
         filament = spool.get("filament", {})
         material = filament.get("material", "PLA")
         vendor = (filament.get("vendor") or {}).get("name", "Generic")

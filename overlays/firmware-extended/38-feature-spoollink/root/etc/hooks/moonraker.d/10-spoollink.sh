@@ -22,6 +22,9 @@ if [ "$1" = start ]; then
     UNLOAD_LOCATION=$(/usr/local/bin/extended-config.py get "$EXTENDED_CFG" spoolman unload_location "" 2>/dev/null)
     UNLOAD_LOCATION_LINE=""
     [ -n "$UNLOAD_LOCATION" ] && UNLOAD_LOCATION_LINE="unload_location: $UNLOAD_LOCATION"
+    SYNC_SLOT=$(/usr/local/bin/extended-config.py get "$EXTENDED_CFG" spoolman sync_slot "" 2>/dev/null)
+    SYNC_SLOT_LINE=""
+    [ -n "$SYNC_SLOT" ] && SYNC_SLOT_LINE="sync_slot: $SYNC_SLOT"
 
     if [ -n "$SPOOLMAN_HOST" ]; then
         mkdir -p "$(dirname "$MOONRAKER_CFG")" "$CACHE_DIR"
@@ -41,6 +44,7 @@ force_generic_vendor: $FORCE_GENERIC_VENDOR
 tag_store: ${TAG_STORE:-card_uids}
 sync_location: $SYNC_LOCATION
 $UNLOAD_LOCATION_LINE
+$SYNC_SLOT_LINE
 EOF
         chown lava:lava "$MOONRAKER_CFG"
     else

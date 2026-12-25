@@ -236,6 +236,13 @@ it does not maintain its own WebSocket connection.
      channel map is cleared. The channel map is rebuilt from the loaded spools first.
    - `_channel_spool_ids` is in memory and reset on Klippy disconnect. The start-up
      reconcile covers the gap that leaves.
+10. When `sync_slot` is enabled (default: as `sync_location`), the extra field `slot`
+    holds `T<channel+1>` for every loaded spool, written and cleared on the events of
+    step 9 (`PATCH api/v1/spool/{id}` with `{"extra": {"slot": ...}}`, `null` removes it;
+    Spoolman keeps the other extra fields). A spool left on a second channel gets that
+    channel. A slot is only cleared while it holds a value SpoolLink writes. At Klippy
+    `ready` the loaded spools get their slot, and stale spools found by their location
+    lose it.
 
 
 # Testing

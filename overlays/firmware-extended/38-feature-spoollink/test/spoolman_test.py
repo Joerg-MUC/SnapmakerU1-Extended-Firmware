@@ -439,6 +439,102 @@ async def test_location():
     check("location untouched", location(keep), "Shelf")
 
 
+async def test_slot():
+    vendor = api("POST", "/vendor", {"name": "SpoolLink Slot Test"})
+    filament = api("POST", "/filament", {
+        "name": "Slot", "vendor_id": vendor["id"], "material": "PLA",
+        "density": 1.24, "diameter": 1.75, "color_hex": "FF00FF"})
+
+    async def link(**config):
+        config.setdefault("sync_location", True)
+        sl = load_spoollink(**config)
+        sl.server.components["machine"] = Machine(PRINTER)
+        await sl.component_init()
+        return sl
+
+    def spool(**body):
+        return api("POST", "/spool", {"filament_id": filament["id"], **body})["id"]
+
+    def state(spool_id):
+        data = api("GET", f"/spool/{spool_id}")
+        raw = (data.get("extra") or {}).get("slot")
+        return data.get("location"), json.loads(raw) if raw else ""
+
+    def put_slot(spool_id, value):
+        api("PATCH", f"/spool/{spool_id}", {"extra": {"slot": json.dumps(value)}})
+
+    async def load(sl, channel, spool_id):
+        await sl._apply_spool(channel, api("GET", f"/spool/{spool_id}"), "")
+        await settle()
+
+    async def unload(sl, channel):
+        sl._handle_feed_channel(channel, True)
+        sl._handle_feed_channel(channel, False)
+        await settle()
+
+    print("-- slot sync")
+    sl = await link()
+    check("sync_slot follows sync_location", sl._sync_slot, True)
+    api("POST", "/field/spool/keepme", {"name": "Keep", "field_type": "text"})
+    a = spool(extra={"keepme": json.dumps("x")})
+    b = spool()
+    await load(sl, 2, a)
+    check("load sets the tool head", state(a), (PRINTER, "T3"))
+    check("other extra fields stay",
+          json.loads(api("GET", f"/spool/{a}")["extra"]["keepme"]), "x")
+    await unload(sl, 2)
+    check("unload clears the slot", state(a), (None, ""))
+
+    await load(sl, 0, a)
+    await load(sl, 0, b)
+    check("replacement clears the old slot", (state(a), state(b)),
+          ((None, ""), (PRINTER, "T1")))
+    await unload(sl, 0)
+
+    await load(sl, 0, a)
+    await load(sl, 1, a)
+    check("the later channel wins", state(a), (PRINTER, "T2"))
+    await unload(sl, 1)
+    check("left on the first channel only", state(a), (PRINTER, "T1"))
+    await unload(sl, 0)
+
+    await load(sl, 3, a)
+    put_slot(a, "2-4")
+    await unload(sl, 3)
+    check("a slot entered by hand survives", state(a), (None, "2-4"))
+    await load(sl, 3, a)
+    check("loading replaces it", state(a), (PRINTER, "T4"))
+    await unload(sl, 3)
+
+    print("-- slot reconcile")
+    stale = spool(location=PRINTER)
+    loaded = spool(location=PRINTER)
+    put_slot(stale, "T2")
+    sl = await link()
+    sl._ptc_spool_ids = [0, 0, 0, loaded]
+    await sl._reconcile_locations()
+    await settle()
+    check("stale slot cleared, loaded spool gets its head",
+          (state(stale), state(loaded)), ((None, ""), (PRINTER, "T4")))
+
+    print("-- slot without location")
+    sl = await link(sync_location=False, sync_slot=True)
+    keep = spool(location="Shelf")
+    await load(sl, 1, keep)
+    check("slot set, location untouched", state(keep), ("Shelf", "T2"))
+    await unload(sl, 1)
+    check("slot cleared, location untouched", state(keep), ("Shelf", ""))
+
+    print("-- sync_slot off")
+    sl = await link(sync_slot=False)
+    off = spool()
+    put_slot(off, "2-4")
+    await load(sl, 0, off)
+    check("slot untouched on load", state(off), (PRINTER, "2-4"))
+    await unload(sl, 0)
+    check("slot untouched on unload", state(off), (None, "2-4"))
+
+
 async def test_crosstalk():
     vendor = api("POST", "/vendor", {"name": "SpoolLink Crosstalk Test"})
     filament = api("POST", "/filament", {
@@ -874,6 +970,7 @@ def main():
 
     asyncio.run(test_stores(native))
     asyncio.run(test_location())
+    asyncio.run(test_slot())
     asyncio.run(test_crosstalk())
     asyncio.run(test_cache(native))
     test_firmware_config(native)

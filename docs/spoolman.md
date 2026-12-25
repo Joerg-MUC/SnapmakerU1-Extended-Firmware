@@ -89,6 +89,25 @@ The setting is stored as `tag_store` (`card_uids` or `native`) in the
 `[spoolman]` section of `extended2.cfg`. Editing it by hand switches the store
 without moving any links.
 
+## Slot Tracking (`sync_slot`)
+
+Optional. While a spool is loaded, SpoolLink writes the tool head it sits on
+(`T1` to `T4`) into the spool's extra field `slot` in Spoolman, and creates the
+field (`Slot`, text) if it is missing. The location says which printer, the slot
+says which head.
+
+`sync_slot` follows `sync_location` unless it is set:
+
+```
+extended-config.py add extended2.cfg spoolman sync_slot false
+```
+
+The slot is written and cleared on the same events as the location. It is only
+cleared while it still reads as SpoolLink wrote it, so a position entered by
+hand (for example on a shelf) stays. The start banner shows `sync slot: True`.
+With `sync_slot` but without `sync_location`, a slot whose unload was missed
+while Klippy was disconnected is not cleared at startup.
+
 ## Location Tracking (`sync_location`)
 
 Optional. While a spool is loaded on a channel, SpoolLink writes the printer's
